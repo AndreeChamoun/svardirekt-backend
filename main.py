@@ -10,10 +10,10 @@ app = FastAPI()
 
 ELKS_USER = os.getenv("ELKS_API_USER", "")
 ELKS_PASS = os.getenv("ELKS_API_PASS", "")
-ELKS_NUMBER = os.getenv("ELKS_NUMBER", "")          # e.g. +4681234567
-OWNER_PHONE = os.getenv("OWNER_PHONE", "")          # Your mobile now; client's later
+ELKS_NUMBER = os.getenv("ELKS_NUMBER", "")
+OWNER_PHONE = os.getenv("OWNER_PHONE", "")
 COMPANY_NAME = os.getenv("COMPANY_NAME", "Nordisk VVS")
-SMS_SENDER = os.getenv("SMS_SENDER", "SvarDirekt")  # Max 11 alphanumeric chars
+SMS_SENDER = os.getenv("SMS_SENDER", "SvarDirekt")
 WEBHOOK_SECRET = os.getenv("ELEVENLABS_WEBHOOK_SECRET", "")
 
 PROCESSED_CALLS: set[str] = set()
@@ -57,6 +57,28 @@ async def send_sms(to: str, message: str) -> None:
         print("46elks SMS:", resp.status_code, resp.text)
 
 
+def extract_fields(analysis: dict) -> dict:
+    out: dict = {}
+
+    def ingest(item: dict, fallback_key: str = "") -> None:
+        if not isinstance(item, dict) or item.get("value") is None:
+            return
+        for k in (item.get("name"), item.get("data_collection_id"), fallback_key):
+            if k:
+                out[k] = item["value"]
+
+    for k, v in (analysis.get("data_collection_results") or {}).items():
+        ingest(v, k)
+    for item in analysis.get("data_collection_results_list") or []:
+        ingest(item)
+    for scope in analysis.get("scoped") or []:
+        for k, v in (scope.get("data_collection_results") or {}).items():
+            ingest(v, k)
+        for item in scope.get("data_collection_results_list") or []:
+            ingest(item)
+    return out
+
+
 async def process_call(payload: dict) -> None:
     data = payload.get("data", {})
     conv_id = data.get("conversation_id")
@@ -64,15 +86,23 @@ async def process_call(payload: dict) -> None:
         return
     PROCESSED_CALLS.add(conv_id)
 
-    analysis = data.get("analysis", {})
-    fields = analysis.get("data_collection_results", {})
-    get_val = lambda k, default="Ej angett": (fields.get(k) or {}).get("value") or default
+    analysis = data.get("analysis") or {}
+    fields = extract_fields(analysis)
+    if not fields:
+        print("[DEBUG ANALYSIS PAYLOAD]:", json.dumps(analysis, ensure_ascii=False)[:1000])
 
-    name = get_val("caller_name")
-    phone = get_val("caller_phone")
-    address = get_val("address")
-    job = get_val("job_description", analysis.get("transcript_summary", "Se transkript"))
-    urgent = bool((fields.get("is_urgent") or {}).get("value"))
+    dyn = (data.get("conversation_initiation_client_data") or {}).get("dynamic_variables") or {}
+    caller_id = str(dyn.get("system__caller_id") or "")
+
+    name = fields.get("caller_name") or "Ej angett"
+    raw_phone = str(fields.get("caller_phone") or caller_id or "Ej angett")
+    caller_e164 = normalize_se_phone(raw_phone) or normalize_se_phone(caller_id)
+    phone = caller_e164 or raw_phone
+
+    address = fields.get("address") or "Ej angett"
+    job = fields.get("job_description") or analysis.get("transcript_summary") or "Se transkript"
+    urgent_raw = fields.get("is_urgent")
+    urgent = urgent_raw is True or str(urgent_raw).lower() == "true"
 
     prefix = "[AKUT] " if urgent else ""
     owner_msg = (
@@ -83,7 +113,6 @@ async def process_call(payload: dict) -> None:
     )
     await send_sms(OWNER_PHONE, owner_msg[:300])
 
-    caller_e164 = normalize_se_phone(phone)
     if caller_e164:
         caller_msg = (
             f"Tack for ditt samtal till {COMPANY_NAME}! "
